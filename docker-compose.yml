@@ -1,0 +1,37 @@
+name: jusnity-lab-d173-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_platform
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_platform"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  analytics:
+    build: ./analytics
+    environment:
+      INSIGHT_DATABASE_URL: postgresql://lab_insight:lab_insight_demo_pass@db:5432/lab_platform
+      INSIGHT_OPERATOR_KEY: tok_ops_analyst_demo
+    depends_on:
+      db:
+        condition: service_healthy
+    # 脆弱性のある構成：分析ツールがゲートウェイを通らずホストへ直接公開されている
+    ports:
+      - "127.0.0.1:${LAB_ANALYTICS_PORT:-24101}:8100"
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - analytics
+    ports:
+      - "127.0.0.1:${LAB_PORT:-24100}:8080"
