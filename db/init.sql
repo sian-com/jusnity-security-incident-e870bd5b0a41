@@ -107,8 +107,11 @@ GRANT CONNECT ON DATABASE lab_platform TO lab_insight;
 REVOKE ALL ON SCHEMA lab_core FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA lab_core FROM PUBLIC;
 
+-- 認証済みクエリから set_config('statement_timeout', '0', true) でタイムアウトを上書きできないようにする
+REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM PUBLIC;
+
 -- 分析用には、個人を特定できる項目（氏名・住所・電話・生年月日・口座・SNS連携トークン・
--- 外部ログインID・IPアドレス・パスワードハッシュ・問い合わせ内容）を含まない集計ビューだけを渡す。
+-- 外部ログインID・IPアドレス・パスワードハッシュ・問い合わせ内容・クリエイター情報）を含まない集計ビューだけを渡す。
 -- ビューは所有者（postgres）の権限で lab_core を読むため、lab_insight は lab_core を直接読めない。
 CREATE SCHEMA analytics_mart;
 REVOKE ALL ON SCHEMA analytics_mart FROM PUBLIC;

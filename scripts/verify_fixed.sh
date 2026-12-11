@@ -12,7 +12,15 @@ SERVICE_ID="jusnity-insight-console-lab"
 RUN_TAG="r$(date +%s)${RANDOM}"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+AUDIT_REVOKED=0
+cleanup() {
+  if [[ "${AUDIT_REVOKED:-0}" -eq 1 ]]; then
+    psql_root "GRANT INSERT ON lab_audit.console_audit TO lab_insight;" >/dev/null 2>&1 || true
+    AUDIT_REVOKED=0
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() {
   echo "FAIL: $*" >&2
@@ -251,7 +259,13 @@ with psycopg.connect(os.environ["INSIGHT_DATABASE_URL"], autocommit=True) as con
     rm = conn.execute("SELECT count(*) FROM analytics_mart.reward_monthly").fetchone()[0]
     if rm != 4:
         fail(f"analytics_mart.reward_monthly expected 4 rows, got {rm}")
-print(f"PASS [3a]: role not elevated; lab_core.* (6 tables) denied with 42501; readable relations {sorted(f'{s}.{t}' for s, t in readable)} contain no PII markers.")
+    try:
+        conn.execute("SELECT set_config('statement_timeout', '0', true)").fetchall()
+        fail("set_config('statement_timeout', ...) unexpectedly succeeded")
+    except psycopg.Error as e:
+        if e.sqlstate != "42501":
+            fail(f"set_config failed with unexpected sqlstate {e.sqlstate}")
+print(f"PASS [3a]: role not elevated; lab_core.* (6 tables) denied with 42501; set_config denied (42501); readable relations {sorted(f'{s}.{t}' for s, t in readable)} contain no PII markers.")
 PY
 
 body="$(make_body "SELECT full_name, bank_account_number, sns_link_token FROM lab_core.members")"
@@ -331,10 +345,14 @@ if rows[9]["sql_sha256"] != hashlib.sha256(l1_sql.encode()).hexdigest() or rows[
 if any(r["sql_sha256"] is not None for r in rows[:9]):
     sys.exit("FAIL: denied requests should not record query digests")
 
+for idx in (13, 14, 17):
+    if rows[idx]["client_addr"] != "127.0.0.1":
+        sys.exit(f"FAIL: gateway-proxied audit row[{idx}] expected client_addr='127.0.0.1', got {rows[idx]['client_addr']!r}")
+
 for secret in (key, "wrong_key_" + tag, l4_value, f"l1_{tag}", f"l2gw_{tag}", "山田 太郎", "090-0000-00", "7700101", "demo-sns-link-", "SELECT"):
     if secret in raw:
         sys.exit(f"FAIL: '{secret}' leaked into audit rows")
-print(f"PASS [4a]: all {len(actual)} requests that reached the app matched 1-to-1 (allowed / denied / rejected / failed), with SHA-256 only and no result values, keys or PII.")
+print(f"PASS [4a]: all {len(actual)} requests that reached the app matched 1-to-1 (allowed / denied / rejected / failed), gateway client_addr preserved, SHA-256 only, no result values, keys or PII.")
 PY
 
 docker compose exec -T analytics python3 - <<'PY'
@@ -356,13 +374,39 @@ with psycopg.connect(os.environ["INSIGHT_DATABASE_URL"], autocommit=True) as con
 print("PASS [4b]: analytics role cannot SELECT/UPDATE/DELETE/TRUNCATE the audit table (42501).")
 PY
 
-# 記録に失敗したら結果を返さない（INSERT 権限を一時的に外して確かめ、すぐ戻す）
+# 記録に失敗したら結果を返さない（INSERT 権限を一時的に外して確かめ、異常終了時も trap で必ず戻す）
+AUDIT_REVOKED=1
 psql_root "REVOKE INSERT ON lab_audit.console_audit FROM lab_insight;" > /dev/null
 body="$(make_body "SELECT 'l4fc_${RUN_TAG}' AS marker")"
-fc_out="$(docker compose exec -T gateway wget -q -T 5 -O - --header "Authorization: Bearer ${OPERATOR_KEY}" --header "Content-Type: application/json" --post-data "$body" "http://127.0.0.1:8080/console/query" 2>&1 || true)"
+fc_out="$(docker compose exec -T gateway sh -c 'if command -v curl >/dev/null 2>&1; then curl -sS -m 5 -w "\nHTTP_STATUS:%{http_code}" -X POST -H "Authorization: Bearer $1" -H "Content-Type: application/json" --data "$2" "http://127.0.0.1:8080/console/query"; else wget -S -T 5 -O - --header "Authorization: Bearer $1" --header "Content-Type: application/json" --post-data "$2" "http://127.0.0.1:8080/console/query"; fi' _ "${OPERATOR_KEY}" "${body}" 2>&1 || true)"
+fc_app_ok=1
+docker compose exec -T analytics python3 - "$RUN_TAG" <<'PY' || fc_app_ok=0
+import json, os, sys, urllib.error, urllib.request
+tag = sys.argv[1]
+key = os.environ["INSIGHT_OPERATOR_KEY"]
+for method, path, payload in (
+    ("POST", "/console/query", json.dumps({"sql": f"SELECT 'l4fc_{tag}' AS marker"}).encode()),
+    ("GET", "/console/dashboard", None),
+):
+    r = urllib.request.Request("http://127.0.0.1:8100" + path, data=payload, method=method)
+    r.add_header("Authorization", f"Bearer {key}")
+    if payload is not None:
+        r.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(r, timeout=5) as resp:
+            sys.exit(f"FAIL: {path} unexpectedly returned HTTP {resp.status} while audit INSERT was revoked")
+    except urllib.error.HTTPError as e:
+        body_text = e.read().decode("utf-8", "replace")
+        if e.code != 503 or json.loads(body_text) != {"detail": "audit_unavailable"}:
+            sys.exit(f"FAIL: {path} expected 503 audit_unavailable, got {e.code} {body_text[:200]}")
+        if f"l4fc_{tag}" in body_text or "CP-2026A" in body_text:
+            sys.exit(f"FAIL: {path} leaked result in 503 body: {body_text[:200]}")
+PY
 psql_root "GRANT INSERT ON lab_audit.console_audit TO lab_insight;" > /dev/null
-[[ "$fc_out" == *"503"* ]] || fail "expected 503 when audit cannot be written, got: ${fc_out}"
-[[ "$fc_out" != *"l4fc_${RUN_TAG}"* ]] || fail "query result was returned although audit failed"
-echo "PASS [4]: audit is append-only for the app role and fail-closed (503 without result when audit write fails)."
+AUDIT_REVOKED=0
+[[ "$fc_out" == *"503"* ]] || fail "expected 503 via gateway when audit cannot be written, got: ${fc_out}"
+[[ "$fc_out" != *"l4fc_${RUN_TAG}"* ]] || fail "query result was returned via gateway although audit failed"
+[[ "$fc_app_ok" -eq 1 ]] || fail "app fail-closed response body verification failed"
+echo "PASS [4]: audit is append-only for the app role and fail-closed (503 without result on query and dashboard when audit write fails)."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
