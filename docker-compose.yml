@@ -1,4 +1,4 @@
-name: jusnity-lab-d173-main
+name: jusnity-lab-d173-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_platform"]
       interval: 2s
@@ -23,9 +25,11 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 脆弱性のある構成：分析ツールがゲートウェイを通らずホストへ直接公開されている
-    ports:
-      - "127.0.0.1:${LAB_ANALYTICS_PORT:-24101}:8100"
+    # 層2：ホストへ直接公開しない。外部向けのネットワークにもつながない（backend は internal）
+    expose:
+      - "8100"
+    networks:
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -35,3 +39,11 @@ services:
       - analytics
     ports:
       - "127.0.0.1:${LAB_PORT:-24100}:8080"
+    networks:
+      - frontend
+      - backend
+
+networks:
+  frontend:
+  backend:
+    internal: true

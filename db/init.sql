@@ -100,9 +100,51 @@ INSERT INTO lab_core.creator_candidates VALUES
 
 -- 分析ツールの接続ロール
 CREATE ROLE lab_insight LOGIN PASSWORD 'lab_insight_demo_pass';
+REVOKE ALL ON DATABASE lab_platform FROM PUBLIC;
 GRANT CONNECT ON DATABASE lab_platform TO lab_insight;
 
--- 脆弱性のある構成：分析しやすいように、本番スキーマを丸ごと読めるようにしてある
--- （口座・SNS連携の認証情報・取引先担当者のパスワードハッシュまで分析ツールから読める）
-GRANT USAGE ON SCHEMA lab_core TO lab_insight;
-GRANT SELECT ON ALL TABLES IN SCHEMA lab_core TO lab_insight;
+-- 層3（データ最小化）：lab_insight には本番スキーマ lab_core への権限を一切与えない。
+REVOKE ALL ON SCHEMA lab_core FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA lab_core FROM PUBLIC;
+
+-- 分析用には、個人を特定できる項目（氏名・住所・電話・生年月日・口座・SNS連携トークン・
+-- 外部ログインID・IPアドレス・パスワードハッシュ・問い合わせ内容）を含まない集計ビューだけを渡す。
+-- ビューは所有者（postgres）の権限で lab_core を読むため、lab_insight は lab_core を直接読めない。
+CREATE SCHEMA analytics_mart;
+REVOKE ALL ON SCHEMA analytics_mart FROM PUBLIC;
+
+CREATE VIEW analytics_mart.reward_monthly AS
+SELECT reward_month, campaign_code,
+       count(DISTINCT member_id)::int AS members,
+       sum(reward_amount)::int        AS total_reward
+  FROM lab_core.member_rewards
+ GROUP BY reward_month, campaign_code;
+
+CREATE VIEW analytics_mart.member_segments AS
+SELECT prefecture, external_login_provider AS login_provider, registered_month,
+       count(*)::int AS members
+  FROM lab_core.members
+ GROUP BY prefecture, external_login_provider, registered_month;
+
+GRANT USAGE ON SCHEMA analytics_mart TO lab_insight;
+GRANT SELECT ON analytics_mart.reward_monthly, analytics_mart.member_segments TO lab_insight;
+
+-- 層4（監査記録）：追記専用。lab_insight は INSERT だけでき、読み取り・書き換え・削除はできない。
+CREATE SCHEMA lab_audit;
+REVOKE ALL ON SCHEMA lab_audit FROM PUBLIC;
+
+CREATE TABLE lab_audit.console_audit (
+    audit_id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    occurred_at    timestamptz NOT NULL DEFAULT now(),
+    actor          text,
+    endpoint       text NOT NULL,
+    decision       text NOT NULL,
+    row_count      integer NOT NULL DEFAULT 0,
+    sql_sha256     text,
+    sql_length     integer,
+    error_sqlstate text,
+    client_addr    text
+);
+
+GRANT USAGE ON SCHEMA lab_audit TO lab_insight;
+GRANT INSERT ON lab_audit.console_audit TO lab_insight;
